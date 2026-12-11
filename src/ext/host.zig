@@ -85,6 +85,7 @@ pub const HostBridge = struct {
             .emit = cEmit,
             .provide_opaque = cProvideOpaque,
             .withdraw_opaque = cWithdrawOpaque,
+            .get_opaque = cGetOpaque,
         };
     }
 };
@@ -331,6 +332,15 @@ fn cProvideOpaque(
     return 0;
 }
 
+/// Read an opaque service from the coeffect store by key.
+/// Returns null if the key is not currently provided.
+fn cGetOpaque(ctx: *anyopaque, key: [*:0]const u8) callconv(.c) ?*const ExtService {
+    const bridge = bridgeOf(ctx);
+    const key_slice = abi.cStrSlice(key);
+    const store_key = extServiceKey(key_slice);
+    return bridge.ctx.store.get(*const ExtService, store_key) catch null;
+}
+
 /// Withdraw an opaque service: call its free_fn, then restrict the store key.
 fn cWithdrawOpaque(ctx: *anyopaque, key: [*:0]const u8) callconv(.c) void {
     const bridge = bridgeOf(ctx);
@@ -368,6 +378,7 @@ test "HostBridge.hostApi fills all function pointers" {
     try std.testing.expect(api.emit == cEmit);
     try std.testing.expect(api.provide_opaque == cProvideOpaque);
     try std.testing.expect(api.withdraw_opaque == cWithdrawOpaque);
+    try std.testing.expect(api.get_opaque == cGetOpaque);
 }
 
 test "cSubscribe + cEmit: C handler receives emitted JSON" {
@@ -609,5 +620,35 @@ test "cProvideOpaque inverse: LIFO rollback calls free_fn then restricts key" {
     try std.testing.expect(freed);
     try std.testing.expect(!ctx.has(k));
 
+    std.testing.allocator.destroy(bridge);
+}
+
+test "cGetOpaque: returns service after provide, null after withdraw" {
+    const ctx = try Context.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    const bridge = try std.testing.allocator.create(HostBridge);
+    const declared = [_]Key{extServiceKey("svc.get")};
+    bridge.* = .{ .ctx = ctx, .allocator = std.testing.allocator, .declared_provide = &declared };
+
+    const api = bridge.hostApi();
+
+    var dummy: u32 = 7;
+
+    // Before provide: get_opaque returns null.
+    try std.testing.expectEqual(@as(?*const ExtService, null), api.get_opaque(api.ctx, "svc.get"));
+
+    _ = api.provide_opaque(api.ctx, "svc.get", &dummy, null);
+
+    // After provide: get_opaque returns the service and ptr matches.
+    const svc = api.get_opaque(api.ctx, "svc.get");
+    try std.testing.expect(svc != null);
+    try std.testing.expectEqual(@as(*u32, @ptrCast(@alignCast(svc.?.ptr))), &dummy);
+
+    // After withdraw: get_opaque returns null again.
+    api.withdraw_opaque(api.ctx, "svc.get");
+    try std.testing.expectEqual(@as(?*const ExtService, null), api.get_opaque(api.ctx, "svc.get"));
+
+    ctx.dispose.recover(ctx);
     std.testing.allocator.destroy(bridge);
 }

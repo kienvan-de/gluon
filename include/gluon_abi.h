@@ -66,8 +66,9 @@ extern "C" {
 /* ── Forward declarations ─────────────────────────────────────────── */
 
 typedef struct GluonHostApi    GluonHostApi;
-typedef struct GluonExtMeta GluonExtMeta;
-typedef struct GluonExtVTable GluonExtVTable;
+typedef struct GluonExtMeta    GluonExtMeta;
+typedef struct GluonExtVTable  GluonExtVTable;
+typedef struct GluonExtService GluonExtService;
 
 /**
  * Opaque handle the plugin returns from activate().
@@ -239,6 +240,31 @@ struct GluonHostApi {
      * deactivation. Use this for hot-unprovisioning while staying active.
      */
     void (*withdraw_opaque)(void* ctx, const char* key);
+
+    /**
+     * Read a service previously provided under `key`.
+     *
+     * Returns the GluonExtService* for the named key, or NULL if the key
+     * is not currently provided. The returned pointer is valid until the
+     * provider withdraws the service (at least until this plugin's
+     * deactivate() returns, by Theorem 70).
+     *
+     * This is the C-ABI equivalent of:
+     *   ctx.get(*const GluonExtService, extServiceKey(key))
+     *
+     * Usage:
+     *   const GluonExtService* svc = host->get_opaque(host->ctx, "my.key");
+     *   if (!svc) return NULL;  // should not happen if key is in inject[]
+     *   const MyService* reg = (const MyService*)svc->ptr;
+     *
+     * Threading: same contract as all GluonHostApi calls — call only from
+     * the thread that invoked activate() or deactivate().
+     *
+     * Note: a plugin should still declare the key in inject[] so that Gluon
+     * waits for it to be provided before calling activate(). Without inject[],
+     * get_opaque may return NULL if called too early.
+     */
+    const GluonExtService* (*get_opaque)(void* ctx, const char* key);
 };
 
 /* ── Ext vtable ────────────────────────────────────────────────── */
@@ -327,12 +353,12 @@ struct GluonExtVTable {
  *   ctx.get(*const GluonExtService, extServiceKey("my.service"))
  * and then cast .ptr.
  */
-typedef struct {
+struct GluonExtService {
     /** The opaque service pointer the plugin provided. */
     void* ptr;
     /** Cleanup callback (may be NULL). Called when the provision is withdrawn. */
     GluonFreeFn free_fn;  /* nullable */
-} GluonExtService;
+};
 
 #ifdef __cplusplus
 } /* extern "C" */

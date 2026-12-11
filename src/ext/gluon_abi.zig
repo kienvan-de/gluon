@@ -135,6 +135,18 @@ pub const GluonHostApi = extern struct {
         ctx: *anyopaque,
         key: [*:0]const u8,
     ) callconv(.c) void,
+
+    /// Read a service from the coeffect store.
+    /// C-ABI equivalent of ctx.get(*const ExtService, extServiceKey(key)).
+    /// Returns null if the key is not currently provided.
+    /// Valid until the provider withdraws (at least until this plugin's
+    /// deactivate() returns, by Theorem 70).
+    /// A plugin should still declare the key in inject[] so Gluon waits
+    /// for it before calling activate().
+    get_opaque: *const fn (
+        ctx: *anyopaque,
+        key: [*:0]const u8,
+    ) callconv(.c) ?*const ExtService,
 };
 
 // ── Ext vtable ─────────────────────────────────────────────────

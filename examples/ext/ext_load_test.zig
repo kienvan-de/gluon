@@ -86,7 +86,14 @@ fn expectEqual(comptime T: type, expected: T, actual: T, comptime msg: []const u
 
 // ── Tests ─────────────────────────────────────────────────────────
 
-fn testLoadAndEmit(allocator: std.mem.Allocator, plugin_path: []const u8, plugin_label: []const u8) !void {
+fn testLoadAndEmit(
+    allocator: std.mem.Allocator,
+    plugin_path: []const u8,
+    plugin_label: []const u8,
+    /// Optional path to a greeter .so to load before the printer.
+    /// Pass null for plugins that don't inject "greeter.service".
+    greeter_path: ?[]const u8,
+) !void {
     std.debug.print("\n[{s}] opening {s}\n", .{ plugin_label, plugin_path });
 
     var loader = ExtLoader.open(allocator, plugin_path) catch |err| {
@@ -95,13 +102,34 @@ fn testLoadAndEmit(allocator: std.mem.Allocator, plugin_path: []const u8, plugin
     };
     defer loader.deinit();
 
+    var greeter_loader_opt: ?ExtLoader = if (greeter_path) |gp|
+        ExtLoader.open(allocator, gp) catch |err| {
+            std.debug.print("[{s}] greeter ExtLoader.open skipped: {}\n", .{ plugin_label, err });
+            return;
+        }
+    else
+        null;
+    defer if (greeter_loader_opt) |*gl| gl.deinit();
+
     var orch = try Orchestrator.init(allocator);
     defer orch.deinit();
 
-    // Load bus first (plugin injects it).
+    // Load bus first (printer injects it).
     const bus_id = try orch.load(bus_provider_component, gluon.component.root);
 
-    // Load the plugin — drives vtable.activate() inside the .so.
+    // Load greeter if required (c_printer injects "greeter.service").
+    var greeter_id: ?gluon.FiberId = null;
+    if (greeter_loader_opt) |*gl| {
+        greeter_id = try orch.loadWithConfig(
+            gl.pluginComponent(),
+            gluon.component.root,
+            gl.vtableConfig(),
+        );
+        expectEqual(gluon.Phase, gluon.Phase.active, orch.registry.get(greeter_id.?).?.phase,
+            "greeter should be active before printer");
+    }
+
+    // Load the printer plugin — drives vtable.activate() inside the .so.
     const pr_id = try orch.loadWithConfig(
         loader.pluginComponent(),
         gluon.component.root,
@@ -116,7 +144,7 @@ fn testLoadAndEmit(allocator: std.mem.Allocator, plugin_path: []const u8, plugin
     const n = bus.emit([]const u8, "print", &payload);
     expectEqual(usize, 1, n, "exactly one listener should receive the emit");
 
-    // Unload the plugin — LIFO rollback calls vtable.deactivate().
+    // Unload the printer — LIFO rollback calls vtable.deactivate().
     try orch.unloadFiber(pr_id);
     expectEqual(gluon.Phase, gluon.Phase.inactive, orch.registry.get(pr_id).?.phase,
         "plugin should be inactive after unload");
@@ -125,9 +153,62 @@ fn testLoadAndEmit(allocator: std.mem.Allocator, plugin_path: []const u8, plugin
     const n2 = bus.emit([]const u8, "print", &payload);
     expectEqual(usize, 0, n2, "no listener after unload");
 
+    if (greeter_id) |gid| try orch.unloadFiber(gid);
     try orch.unloadFiber(bus_id);
 
     std.debug.print("[{s}] OK\n", .{plugin_label});
+}
+
+/// get_opaque integration test: load greeter + c_printer together.
+/// Verifies that c_printer's activate() can call get_opaque("greeter.service")
+/// and invoke the GreeterService function pointer — the new API end-to-end.
+fn testGetOpaque(allocator: std.mem.Allocator, c_printer_path: []const u8, c_greeter_path: []const u8) !void {
+    std.debug.print("\n[get_opaque] c_printer + c_greeter\n", .{});
+
+    var printer_loader = ExtLoader.open(allocator, c_printer_path) catch |err| {
+        std.debug.print("[get_opaque] c_printer skipped: {}\n", .{err});
+        return;
+    };
+    defer printer_loader.deinit();
+
+    var greeter_loader = ExtLoader.open(allocator, c_greeter_path) catch |err| {
+        std.debug.print("[get_opaque] c_greeter skipped: {}\n", .{err});
+        return;
+    };
+    defer greeter_loader.deinit();
+
+    var orch = try Orchestrator.init(allocator);
+    defer orch.deinit();
+
+    // Load bus and greeter — both are inject deps of c_printer.
+    const bus_id = try orch.load(bus_provider_component, gluon.component.root);
+    const gr_id = try orch.loadWithConfig(
+        greeter_loader.pluginComponent(),
+        gluon.component.root,
+        greeter_loader.vtableConfig(),
+    );
+    expectEqual(gluon.Phase, gluon.Phase.active, orch.registry.get(gr_id).?.phase,
+        "greeter should be active");
+
+    // Load c_printer — its activate() calls get_opaque("greeter.service") and
+    // calls greeter->greet("c_printer"). If that doesn't panic we're good.
+    const pr_id = try orch.loadWithConfig(
+        printer_loader.pluginComponent(),
+        gluon.component.root,
+        printer_loader.vtableConfig(),
+    );
+    expectEqual(gluon.Phase, gluon.Phase.active, orch.registry.get(pr_id).?.phase,
+        "c_printer should be active after get_opaque call in activate");
+
+    // greeter.service must still be live (printer only reads, doesn't withdraw).
+    expect(orch.root_ctx.has(gluon.extServiceKey("greeter.service")),
+        "greeter.service still live after c_printer activate");
+
+    try orch.unloadFiber(pr_id);
+    try orch.unloadFiber(gr_id);
+    try orch.unloadFiber(bus_id);
+
+    std.debug.print("[get_opaque] OK\n", .{});
 }
 
 fn testInactiveUntilBus(allocator: std.mem.Allocator, plugin_path: []const u8) !void {
@@ -246,8 +327,9 @@ pub fn main() !void {
     std.debug.print("C   greeter:  {s}\n", .{paths.c_greeter_path});
 
     // Pattern B — EventBus emit/subscribe.
-    try testLoadAndEmit(allocator, paths.zig_printer_path, "zig_printer");
-    try testLoadAndEmit(allocator, paths.c_printer_path, "c_printer");
+    // Zig printer has no greeter dep; c_printer now injects "greeter.service".
+    try testLoadAndEmit(allocator, paths.zig_printer_path, "zig_printer", null);
+    try testLoadAndEmit(allocator, paths.c_printer_path, "c_printer", paths.c_greeter_path);
 
     // Spatial composability.
     try testInactiveUntilBus(allocator, paths.zig_printer_path);
@@ -260,6 +342,9 @@ pub fn main() !void {
 
     // Pattern A — direct call via opaque service (C greeter).
     try testDirectCall(allocator, paths.c_greeter_path, "c_greeter");
+
+    // get_opaque: c_printer calls get_opaque("greeter.service") in activate().
+    try testGetOpaque(allocator, paths.c_printer_path, paths.c_greeter_path);
 
     if (failed) {
         std.debug.print("\n=== SOME TESTS FAILED ===\n", .{});
