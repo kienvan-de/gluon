@@ -1,5 +1,4 @@
 //! Gluon — a Zig implementation of spatiotemporal composability.
-//! See plan/building-blocks.md for the paper-to-module map.
 //!
 //! Implements the core library of the Cordis meta-framework (arXiv:2608.25512):
 //! revertible effects, reactive coeffects, the unified context paradigm, the

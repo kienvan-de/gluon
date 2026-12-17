@@ -104,7 +104,6 @@ exe.root_module.addImport("gluon", gluon.module("gluon"));
 ## Documentation
 
 - **[DEVELOPMENT.md](DEVELOPMENT.md)** — building, testing, architecture, and how the paper maps to the code
-- **[plan/building-blocks.md](plan/building-blocks.md)** — the paper-to-module map
 - The paper: [arXiv:2608.25512](https://arxiv.org/abs/2608.25512)
 
 ---

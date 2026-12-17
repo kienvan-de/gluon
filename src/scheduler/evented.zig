@@ -3,7 +3,7 @@
 //! cancelled cooperatively (L-Divert). Isolated here so churn in `std.Io`
 //! touches only this file; the orchestrator never imports `std.Io`.
 //!
-//! Mapping (see plan/async-inertia-design.md §3):
+//! Mapping:
 //!   - spawn(run, state)  → io.async(entry, .{boxed}) → Future(TaskResult)
 //!   - awaitTask(task)     → future.await(io)
 //!   - cancelTask(task)    → set our cooperative flag, then future.cancel(io)

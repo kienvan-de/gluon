@@ -37,7 +37,7 @@ Zig suits a low-level, zero-GC implementation of the Context Paradigm:
 - **Infallible revert paths:** error unions (`!T`) plus `defer`/`errdefer` give
   a natural syntax for the inverse half of every revertible effect.
 
-Three decisions underpin the whole implementation (see `plan/building-blocks.md`):
+Three decisions underpin the whole implementation:
 
 | # | Constraint | Resolution |
 |---|---|---|

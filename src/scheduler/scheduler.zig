@@ -2,8 +2,7 @@
 //! abstraction isolating `std.Io` from the orchestrator.
 //!
 //! The orchestrator speaks only this vocabulary (spawn / await / cancel), so
-//! the churn-exposed `std.Io` surface lives behind one backend. See
-//! plan/async-inertia-design.md.
+//! the churn-exposed `std.Io` surface lives behind one backend.
 //!
 //! Backends:
 //!   - `.blocking` (this file): runs each task inline on spawn; await/cancel

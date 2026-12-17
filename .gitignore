@@ -1,3 +1,6 @@
 paper.pdf
 .zig-cache/
 zig-out/
+
+# Internal plans and design notes (kept local, never pushed)
+plan/
