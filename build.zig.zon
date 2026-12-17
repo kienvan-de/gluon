@@ -1,6 +1,6 @@
 .{
     .name = .gluon,
-    .version = "0.1.2",
+    .version = "0.1.3",
     .fingerprint = 0x86958577d0dfa66f,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},

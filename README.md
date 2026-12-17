@@ -86,8 +86,8 @@ Add `gluon` to your `build.zig.zon`:
 ```zig
 .dependencies = .{
     .gluon = .{
-        .url = "https://github.com/kienvan-de/gluon/archive/refs/tags/v0.1.1.tar.gz",
-        .hash = "gluon-0.1.1-b6bf0DPzBgC22_txGmplQ0o0AkyUF5xrABjCub8N3Kpy",
+        .url = "https://github.com/kienvan-de/gluon/archive/refs/tags/v0.1.3.tar.gz",
+        .hash = "gluon-0.1.3-b6bf0MD6BwA2LnidJXfLSTkdrnYqtduriqrsahl9b98n",
     },
 },
 ```
