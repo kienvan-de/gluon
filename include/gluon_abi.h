@@ -154,18 +154,30 @@ struct GluonExtMeta {
 /* ── Threading contract ───────────────────────────────────────────── */
 
 /**
- * All GluonHostApi calls are SINGLE-THREADED and SYNCHRONOUS (finding M9).
+ * Every GluonHostApi call is SINGLE-THREADED and SYNCHRONOUS (finding M9),
+ * EXCEPT post().
  *
  * The Gluon host (EventBus, coeffect store, accumulator) has no internal
- * locks. A plugin MUST only call host functions (subscribe, emit,
- * provide_opaque, withdraw_opaque) from the thread that invoked activate()
- * or deactivate(). Calling host functions from a background thread is
+ * locks. A plugin MUST only call host functions (subscribe, unsubscribe, emit,
+ * provide_opaque, withdraw_opaque, get_opaque) from the thread that invoked
+ * activate() or deactivate(). Calling them from a background thread is
  * undefined behaviour.
  *
- * If a plugin spawns threads, it must complete all host interactions before
- * returning from activate(), and must ensure its threads do not call any
- * host function during or after deactivate().
+ * post() is the one thread-safe function: any thread may call it at any time
+ * while the plugin is active. It does not touch Gluon; it hands a copy of the
+ * event to a host-installed sink, and the host delivers it later on its own
+ * Gluon thread as an ordinary emit (so listeners always run on that thread).
+ *
+ * If a plugin spawns threads it MUST stop (and join) them before deactivate()
+ * returns: after that `host` is freed, and a late post() is a use-after-free.
  */
+
+/** Result codes of post(). */
+#define GLUON_POST_OK        0   /* accepted by the host sink                   */
+#define GLUON_POST_NO_SINK   1   /* the host installed no sink: event dropped    */
+#define GLUON_POST_REJECTED  2   /* the sink refused it (queue full, too large,
+                                    host shutting down): event dropped           */
+#define GLUON_POST_INVALID   3   /* NULL event/json: event dropped               */
 
 /* ── Host API ─────────────────────────────────────────────────────── */
 
@@ -265,6 +277,32 @@ struct GluonHostApi {
      * get_opaque may return NULL if called too early.
      */
     const GluonExtService* (*get_opaque)(void* ctx, const char* key);
+
+    /* ── Cross-thread publish ───────────────────────────────────────── */
+
+    /**
+     * Publish `json` to listeners of `event`, from ANY thread.
+     *
+     * Unlike emit(), post() does not run listeners and does not touch Gluon:
+     * it hands the event to the host, which delivers it later, on its own
+     * Gluon thread, exactly as if emit(event, json) had been called there.
+     *
+     * `event` and `json` are copied before post() returns; the caller may free
+     * or reuse them immediately. Fire and forget: no listener result.
+     * Returns a GLUON_POST_* code; anything but OK means the event was dropped.
+     *
+     * Threading: callable from any thread while the plugin is active, including
+     * the Gluon thread and from inside a listener. Never blocks on Gluon's
+     * progress (only on the host sink's short critical section).
+     *
+     * Requires a host built with post support (appended field: a plugin that
+     * calls post() on an older host reads past the end of this struct).
+     * A plugin gets the host's sink ONLY if it lists "gluon.dyn.post_sink" in
+     * inject[]: it then activates once the host has provided one, and is
+     * deactivated before it goes away. Without that declaration post() returns
+     * GLUON_POST_NO_SINK.
+     */
+    int (*post)(void* ctx, const char* event, const char* json);
 };
 
 /* ── Ext vtable ────────────────────────────────────────────────── */

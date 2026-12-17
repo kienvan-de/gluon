@@ -50,6 +50,8 @@ const EventBus = @import("../event/bus.zig").EventBus;
 const Handler = @import("../event/bus.zig").Handler;
 const acc_mod = @import("../effect/accumulator.zig");
 const store_mod = @import("../coeffect/store.zig");
+const comp_mod = @import("../component/component.zig");
+const effect_iter = @import("../effect/effect_iter.zig");
 const Key = store_mod.Key;
 
 pub const GluonHostApi = abi.GluonHostApi;
@@ -64,6 +66,44 @@ pub fn extServiceKey(name: []const u8) Key {
 /// The EventBus key dynamic plugins and native components share.
 pub const ext_bus_key = Key.of(*EventBus, "gluon.dyn.bus");
 
+/// The post sink: the host-owned, thread-safe hand-off that `host->post`
+/// forwards to. Installed by the host (see `post_sink_component`), never by
+/// Gluon; Gluon owns no queue and no thread (G3).
+///
+/// Host obligations for `post`:
+///   - MUST be thread-safe (it is called from ANY thread) and must not block on
+///     Gluon; a short, bounded critical section is fine.
+///   - MUST copy `event` and `json` before returning (they belong to the caller).
+///   - MUST NOT call into Gluon (no emit, no post, no store access).
+///   - Returns 0 when it accepted the event, any non-zero value to refuse it
+///     (queue full, too large, shutting down); `host->post` reports a refusal
+///     to the plugin as GLUON_POST_REJECTED.
+///   - To deliver, the host's Gluon thread pops an event, RELEASES the queue
+///     lock, and only then calls `emitJson` — a listener may `post` again, and
+///     holding the lock across delivery would deadlock.
+///   - Keep per-thread FIFO order; never drop silently (return non-zero).
+///   - `ctx` must outlive every plugin that can post. Provide the sink with
+///     `post_sink_component`: a plugin receives it only if it lists
+///     `ext_post_sink_key.name` in `inject`, and Gluon then deactivates it
+///     before the sink goes away.
+pub const PostSink = extern struct {
+    ctx: ?*anyopaque,
+    post: *const fn (ctx: ?*anyopaque, event: [*:0]const u8, json: [*:0]const u8) callconv(.c) c_int,
+};
+
+/// The coeffect-store key under which the host provides its `PostSink`
+/// (same pattern as `ext_bus_key`). `dynApply` reads it once, on the Gluon
+/// thread, and copies it into the plugin's `HostBridge`.
+pub const ext_post_sink_key = Key.of(PostSink, "gluon.dyn.post_sink");
+
+/// Deliver `(event, json)` to listeners exactly as `host->emit` does for a
+/// plugin. For a host's drain loop, on its Gluon thread; `ctx` is any context
+/// sharing the bus's store (e.g. `Orchestrator.root_ctx`). Returns the number
+/// of listeners invoked.
+pub fn emitJson(ctx: *Context, event: []const u8, json: []const u8) !usize {
+    return ctx.emit([]const u8, ext_bus_key, event, &json);
+}
+
 /// Per-fiber bridge. Heap-allocated once at activation; freed by the inverse
 /// registered in ext_loader when the fiber's LIFO rollback runs.
 pub const HostBridge = struct {
@@ -75,6 +115,11 @@ pub const HostBridge = struct {
     /// registry's provider table, conflict check, and notify path entirely.
     /// Slice is borrowed from the Extension that owns it; must outlive the bridge.
     declared_provide: []const Key = &.{},
+    /// The host's post sink, copied in at bridge creation (before `activate`
+    /// runs, so any thread the plugin starts later sees it fully initialised).
+    /// IMMUTABLE afterwards: `cPost` reads nothing else, which is what makes it
+    /// callable from any thread. Null = no sink (post returns NO_SINK).
+    post_sink: ?PostSink = null,
 
     /// Build the `GluonHostApi` struct backed by this bridge.
     pub fn hostApi(self: *HostBridge) GluonHostApi {
@@ -86,6 +131,7 @@ pub const HostBridge = struct {
             .provide_opaque = cProvideOpaque,
             .withdraw_opaque = cWithdrawOpaque,
             .get_opaque = cGetOpaque,
+            .post = cPost,
         };
     }
 };
@@ -214,7 +260,7 @@ fn cEmit(
     const bridge = bridgeOf(ctx);
     const event_slice = abi.cStrSlice(event);
     const json_slice = abi.cStrSlice(json);
-    const n = bridge.ctx.emit([]const u8, ext_bus_key, event_slice, &json_slice) catch 0;
+    const n = emitJson(bridge.ctx, event_slice, json_slice) catch 0;
     // L11 diagnostic: in debug builds, warn only if there ARE listeners for this
     // event but NONE were invoked (the classic TypeId-mismatch case: a native
     // subscriber used a payload type other than `[]const u8`, which the bus
@@ -231,6 +277,72 @@ fn cEmit(
         } else |_| {}
     }
 }
+
+/// Thread-safe: callable from ANY thread while the plugin is active.
+///
+/// Reads ONLY the bridge's immutable `post_sink` field — never `bridge.ctx`,
+/// the store, the accumulator, the bus, or Gluon's allocator — and forwards to
+/// the host sink, which copies the strings and queues them.
+fn cPost(
+    ctx: *anyopaque,
+    event: ?[*:0]const u8,
+    json: ?[*:0]const u8,
+) callconv(.c) c_int {
+    const ev = event orelse return abi.GLUON_POST_INVALID;
+    const js = json orelse return abi.GLUON_POST_INVALID;
+    const bridge = bridgeOf(ctx);
+    const sink = bridge.post_sink orelse return abi.GLUON_POST_NO_SINK;
+    return if (sink.post(sink.ctx, ev, js) == 0) abi.GLUON_POST_OK else abi.GLUON_POST_REJECTED;
+}
+
+// ── Post sink provider ────────────────────────────────────────────
+
+const SinkIter = struct {
+    sink: PostSink,
+
+    /// The inverse owns nothing (the store frees its own box on restrict), but
+    /// `Inverse.state` must be non-null; point it at this inert token rather
+    /// than at the iterator, which is freed before the inverse ever runs.
+    var inverse_token: u8 = 0;
+
+    fn next(raw: *anyopaque, _: std.mem.Allocator, c: *Context) anyerror!effect_iter.Step(Context) {
+        const self: *SinkIter = @ptrCast(@alignCast(raw));
+        try c.store.set(PostSink, ext_post_sink_key, self.sink);
+        const Inv = struct {
+            fn call(_: *anyopaque, cc: *Context) void {
+                cc.store.restrict(ext_post_sink_key) catch {};
+            }
+            fn dfn(_: *anyopaque, _: std.mem.Allocator) void {}
+        };
+        return .{
+            .inverse = .{ .state = &inverse_token, .call = Inv.call, .deinit = Inv.dfn },
+            .done = true,
+        };
+    }
+    fn deinit(raw: *anyopaque, a: std.mem.Allocator) void {
+        a.destroy(@as(*SinkIter, @ptrCast(@alignCast(raw))));
+    }
+};
+
+fn postSinkApply(ctx: *Context, config: ?*anyopaque) anyerror!Context.Iterator {
+    const sink: *const PostSink = @ptrCast(@alignCast(config orelse return error.MissingPostSink));
+    const it = try ctx.allocator.create(SinkIter);
+    it.* = .{ .sink = sink.* };
+    return .{ .state = it, .next_fn = SinkIter.next, .deinit_fn = SinkIter.deinit };
+}
+
+/// A ready-made component that provides a `PostSink` under `ext_post_sink_key`.
+/// Load it with the sink as config:
+///
+///   `orch.loadWithConfig(post_sink_component, gluon.component.root, &sink)`
+///
+/// `sink` is copied at activation (only `sink.ctx` must stay valid). Plugins
+/// that use `host->post` list `"gluon.dyn.post_sink"` in `inject`.
+pub const post_sink_component = comp_mod.Component{
+    .inject = &.{},
+    .provide = &.{ext_post_sink_key},
+    .apply = postSinkApply,
+};
 
 /// Provision an opaque service under `key`.
 ///
@@ -379,6 +491,7 @@ test "HostBridge.hostApi fills all function pointers" {
     try std.testing.expect(api.provide_opaque == cProvideOpaque);
     try std.testing.expect(api.withdraw_opaque == cWithdrawOpaque);
     try std.testing.expect(api.get_opaque == cGetOpaque);
+    try std.testing.expect(api.post == cPost);
 }
 
 test "cSubscribe + cEmit: C handler receives emitted JSON" {
@@ -651,4 +764,195 @@ test "cGetOpaque: returns service after provide, null after withdraw" {
 
     ctx.dispose.recover(ctx);
     std.testing.allocator.destroy(bridge);
+}
+
+// ─────────────────────────── post() tests ────────────────────────
+
+/// A single-threaded recording sink for the unit tests below. It COPIES the
+/// strings (as the real contract requires) and returns `rc`.
+const RecSink = struct {
+    ev: [64]u8 = undefined,
+    ev_len: usize = 0,
+    js: [64]u8 = undefined,
+    js_len: usize = 0,
+    calls: u32 = 0,
+    rc: c_int = 0,
+
+    fn post(raw: ?*anyopaque, event: [*:0]const u8, json: [*:0]const u8) callconv(.c) c_int {
+        const self: *RecSink = @ptrCast(@alignCast(raw.?));
+        const e = std.mem.span(event);
+        const j = std.mem.span(json);
+        @memcpy(self.ev[0..e.len], e);
+        self.ev_len = e.len;
+        @memcpy(self.js[0..j.len], j);
+        self.js_len = j.len;
+        self.calls += 1;
+        return self.rc;
+    }
+    fn sink(self: *RecSink) PostSink {
+        return .{ .ctx = self, .post = post };
+    }
+};
+
+/// A bridge whose `ctx` is garbage: proves cPost never dereferences it.
+fn isolatedBridge(sink: ?PostSink) HostBridge {
+    return .{
+        .ctx = @ptrFromInt(@alignOf(Context)),
+        .allocator = std.testing.failing_allocator, // any allocation would fail
+        .post_sink = sink,
+    };
+}
+
+test "post: NO_SINK when the host installed no sink" {
+    var bridge = isolatedBridge(null);
+    const api = bridge.hostApi();
+    try std.testing.expectEqual(abi.GLUON_POST_NO_SINK, api.post(api.ctx, "e", "{}"));
+}
+
+test "post: forwards (event, json) to the sink and returns OK" {
+    var rec = RecSink{};
+    var bridge = isolatedBridge(rec.sink());
+    const api = bridge.hostApi();
+    try std.testing.expectEqual(abi.GLUON_POST_OK, api.post(api.ctx, "task.moved", "{\"id\":7}"));
+    try std.testing.expectEqual(@as(u32, 1), rec.calls);
+    try std.testing.expectEqualStrings("task.moved", rec.ev[0..rec.ev_len]);
+    try std.testing.expectEqualStrings("{\"id\":7}", rec.js[0..rec.js_len]);
+}
+
+test "post: any non-zero sink code is reported as REJECTED" {
+    var rec = RecSink{ .rc = 1 };
+    var bridge = isolatedBridge(rec.sink());
+    const api = bridge.hostApi();
+    try std.testing.expectEqual(abi.GLUON_POST_REJECTED, api.post(api.ctx, "e", "{}"));
+    rec.rc = -5;
+    try std.testing.expectEqual(abi.GLUON_POST_REJECTED, api.post(api.ctx, "e", "{}"));
+    rec.rc = 99;
+    try std.testing.expectEqual(abi.GLUON_POST_REJECTED, api.post(api.ctx, "e", "{}"));
+    try std.testing.expectEqual(@as(u32, 3), rec.calls);
+}
+
+test "post: NULL event or json is INVALID and never reaches the sink" {
+    var rec = RecSink{};
+    var bridge = isolatedBridge(rec.sink());
+    const api = bridge.hostApi();
+    try std.testing.expectEqual(abi.GLUON_POST_INVALID, api.post(api.ctx, null, "{}"));
+    try std.testing.expectEqual(abi.GLUON_POST_INVALID, api.post(api.ctx, "e", null));
+    try std.testing.expectEqual(abi.GLUON_POST_INVALID, api.post(api.ctx, null, null));
+    try std.testing.expectEqual(@as(u32, 0), rec.calls);
+}
+
+test "post: INVALID is checked before NO_SINK" {
+    var bridge = isolatedBridge(null);
+    const api = bridge.hostApi();
+    try std.testing.expectEqual(abi.GLUON_POST_INVALID, api.post(api.ctx, null, "{}"));
+}
+
+test "post: does not retain the caller's buffers (sink copies, caller scribbles)" {
+    var rec = RecSink{};
+    var bridge = isolatedBridge(rec.sink());
+    const api = bridge.hostApi();
+
+    var ev_buf = "config.changed\x00".*;
+    var js_buf = "{\"k\":1}\x00".*;
+    try std.testing.expectEqual(abi.GLUON_POST_OK, api.post(api.ctx, @ptrCast(&ev_buf), @ptrCast(&js_buf)));
+    @memset(&ev_buf, 'X'); // the caller reuses / frees its buffers
+    @memset(&js_buf, 'Y');
+
+    try std.testing.expectEqualStrings("config.changed", rec.ev[0..rec.ev_len]);
+    try std.testing.expectEqualStrings("{\"k\":1}", rec.js[0..rec.js_len]);
+}
+
+test "post: v1 plugins keep working — the v1 prefix of GluonHostApi is unchanged" {
+    // The exact 7-field layout shipped in v0.1.2. A plugin built against it reads
+    // only these offsets, so appending `post` must not move any of them.
+    const V1 = extern struct {
+        ctx: *anyopaque,
+        subscribe: *const fn (*anyopaque, [*:0]const u8, abi.GluonHandlerFn, ?*anyopaque) callconv(.c) GluonSubToken,
+        unsubscribe: *const fn (*anyopaque, GluonSubToken) callconv(.c) void,
+        emit: *const fn (*anyopaque, [*:0]const u8, [*:0]const u8) callconv(.c) void,
+        provide_opaque: *const fn (*anyopaque, [*:0]const u8, *anyopaque, ?abi.GluonFreeFn) callconv(.c) c_int,
+        withdraw_opaque: *const fn (*anyopaque, [*:0]const u8) callconv(.c) void,
+        get_opaque: *const fn (*anyopaque, [*:0]const u8) callconv(.c) ?*const ExtService,
+    };
+    inline for (comptime std.meta.fieldNames(V1)) |name| {
+        try std.testing.expectEqual(@offsetOf(V1, name), @offsetOf(GluonHostApi, name));
+    }
+
+    // `post` is appended after the v1 prefix, never inserted into it.
+    try std.testing.expect(@offsetOf(GluonHostApi, "post") >= @sizeOf(V1));
+
+    // And a v1 view of a real api still routes calls correctly.
+    var bridge = isolatedBridge(null);
+    const api = bridge.hostApi();
+    const v1: *const V1 = @ptrCast(&api);
+    try std.testing.expect(v1.emit == cEmit);
+    try std.testing.expect(v1.get_opaque == cGetOpaque);
+}
+
+test "emitJson delivers to a C subscriber exactly like cEmit" {
+    var bus = EventBus.init(std.testing.allocator);
+    defer bus.deinit();
+    const ctx = try Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.set(*EventBus, ext_bus_key, &bus);
+
+    const bridge = try std.testing.allocator.create(HostBridge);
+    bridge.* = .{ .ctx = ctx, .allocator = std.testing.allocator };
+    const api = bridge.hostApi();
+
+    const Cap = struct {
+        hits: u32 = 0,
+        last: [64]u8 = undefined,
+        len: usize = 0,
+    };
+    var cap = Cap{};
+    const handler: abi.GluonHandlerFn = struct {
+        fn h(state: ?*anyopaque, json: [*:0]const u8) callconv(.c) void {
+            const s: *Cap = @ptrCast(@alignCast(state.?));
+            const j = std.mem.span(json);
+            @memcpy(s.last[0..j.len], j);
+            s.len = j.len;
+            s.hits += 1;
+        }
+    }.h;
+    _ = api.subscribe(api.ctx, "posted", handler, &cap);
+
+    // Host drain path.
+    const n = try emitJson(ctx, "posted", "{\"via\":\"emitJson\"}");
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqualStrings("{\"via\":\"emitJson\"}", cap.last[0..cap.len]);
+    // Plugin path: indistinguishable to the listener.
+    api.emit(api.ctx, "posted", "{\"via\":\"emit\"}");
+    try std.testing.expectEqual(@as(u32, 2), cap.hits);
+    try std.testing.expectEqualStrings("{\"via\":\"emit\"}", cap.last[0..cap.len]);
+
+    // No listener: zero delivered, not an error.
+    try std.testing.expectEqual(@as(usize, 0), try emitJson(ctx, "nobody", "{}"));
+
+    ctx.dispose.recover(ctx);
+    std.testing.allocator.destroy(bridge);
+}
+
+test "emitJson delivers a native []const u8 subscriber (interop with dynamic plugins)" {
+    var bus = EventBus.init(std.testing.allocator);
+    defer bus.deinit();
+    const ctx = try Context.init(std.testing.allocator);
+    defer ctx.deinit();
+    try ctx.set(*EventBus, ext_bus_key, &bus);
+
+    const St = struct {
+        var got: [32]u8 = undefined;
+        var len: usize = 0;
+        fn call(_: *anyopaque, payload: *const anyopaque) void {
+            const m: *const []const u8 = @ptrCast(@alignCast(payload));
+            @memcpy(got[0..m.len], m.*);
+            len = m.len;
+        }
+    };
+    var dummy: u8 = 0;
+    _ = try ctx.on([]const u8, ext_bus_key, "native.ev", .{ .state = &dummy, .call = St.call });
+
+    try std.testing.expectEqual(@as(usize, 1), try emitJson(ctx, "native.ev", "hello"));
+    try std.testing.expectEqualStrings("hello", St.got[0..St.len]);
+    ctx.dispose.recover(ctx);
 }

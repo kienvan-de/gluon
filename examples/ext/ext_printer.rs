@@ -34,7 +34,7 @@ type GluonFreeFn    = unsafe extern "C" fn(ptr: *mut c_void);
 type GluonExtHandle = c_void;
 
 #[repr(C)]
-struct GluonExtMeta {
+pub struct GluonExtMeta {
     name:    *const c_char,
     inject:  *const *const c_char,   // null-terminated array
     provide: *const *const c_char,   // null-terminated array
@@ -42,17 +42,22 @@ struct GluonExtMeta {
 
 // Required: repr(C) + all fields are C function pointers with matching sigs.
 #[repr(C)]
-struct GluonHostApi {
+pub struct GluonHostApi {
     ctx:              *mut c_void,
     subscribe:        unsafe extern "C" fn(*mut c_void, *const c_char, GluonHandlerFn, *mut c_void) -> GluonSubToken,
     unsubscribe:      unsafe extern "C" fn(*mut c_void, GluonSubToken),
     emit:             unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
     provide_opaque:   unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, Option<GluonFreeFn>) -> c_int,
     withdraw_opaque:  unsafe extern "C" fn(*mut c_void, *const c_char),
+    get_opaque:       unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_void,
+    /// The ONE thread-safe call: any thread may post; the host delivers on its
+    /// Gluon thread. Returns GLUON_POST_OK (0), NO_SINK (1), REJECTED (2) or
+    /// INVALID (3). Join your threads before deactivate() returns.
+    post:             unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char) -> c_int,
 }
 
 #[repr(C)]
-struct GluonExtVTable {
+pub struct GluonExtVTable {
     meta:       unsafe extern "C" fn() -> *const GluonExtMeta,
     activate:   unsafe extern "C" fn(*const GluonHostApi) -> *mut GluonExtHandle,
     deactivate: unsafe extern "C" fn(*mut GluonExtHandle),
@@ -62,13 +67,24 @@ struct GluonExtVTable {
 
 // Static null-terminated C strings and arrays.
 // SAFETY: these are `'static` and immutable — safe to return from `meta()`.
-static INJECT_LIST:  [*const c_char; 2] = [c"gluon.dyn.bus".as_ptr(), std::ptr::null()];
-static PROVIDE_LIST: [*const c_char; 1] = [std::ptr::null()];
+//
+// Raw pointers are not `Sync`, so a `static` holding them needs a wrapper that
+// asserts what is true here: the pointees are 'static and never mutated.
+#[repr(transparent)]
+struct SyncPtrs<T>(T);
+unsafe impl<T> Sync for SyncPtrs<T> {}
+
+static INJECT_LIST:  SyncPtrs<[*const c_char; 2]> =
+    SyncPtrs([c"gluon.dyn.bus".as_ptr(), std::ptr::null()]);
+static PROVIDE_LIST: SyncPtrs<[*const c_char; 1]> = SyncPtrs([std::ptr::null()]);
+
+// SAFETY: every field points at 'static, immutable data (see above).
+unsafe impl Sync for GluonExtMeta {}
 
 static META: GluonExtMeta = GluonExtMeta {
     name:    c"rust_printer".as_ptr(),
-    inject:  INJECT_LIST.as_ptr(),
-    provide: PROVIDE_LIST.as_ptr(),
+    inject:  INJECT_LIST.0.as_ptr(),
+    provide: PROVIDE_LIST.0.as_ptr(),
 };
 
 // ── Private plugin state ─────────────────────────────────────────────

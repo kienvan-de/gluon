@@ -13,13 +13,17 @@
 //!
 //! ## Threading contract (M9)
 //!
-//! All GluonHostApi calls are **single-threaded and synchronous**. The Gluon
-//! host (EventBus, coeffect store, accumulator) has no internal locks. A plugin
-//! MUST only call host functions (subscribe, emit, provide_opaque, …) from the
-//! thread that called activate() or deactivate(). Calling host functions from
-//! a background thread is undefined behaviour. If a plugin spawns threads, it
-//! must complete all host interactions before returning from activate(), and
-//! must stop its threads before calling any host function from deactivate().
+//! Every GluonHostApi call is **single-threaded and synchronous** EXCEPT
+//! `post`. The Gluon host (EventBus, coeffect store, accumulator) has no
+//! internal locks. A plugin MUST only call host functions (subscribe, emit,
+//! provide_opaque, …) from the thread that called activate() or deactivate().
+//! Calling them from a background thread is undefined behaviour.
+//!
+//! `post` is the one thread-safe entry point: any thread may call it while the
+//! plugin is active. It never touches Gluon's internals; it hands a copy of
+//! `(event, json)` to a host-installed sink, and the host later delivers it on
+//! its own Gluon thread as an ordinary emit. A plugin that spawns threads must
+//! stop them before deactivate() returns (after that `host` is freed).
 
 const std = @import("std");
 
@@ -39,6 +43,17 @@ pub const GluonHandlerFn = *const fn (
 /// Optional cleanup callback for opaque service values.
 /// Called by Gluon when the provision is withdrawn.
 pub const GluonFreeFn = *const fn (ptr: *anyopaque) callconv(.c) void;
+
+// ── post() result codes ───────────────────────────────────────────
+
+/// Accepted by the host sink; the host will deliver it.
+pub const GLUON_POST_OK: c_int = 0;
+/// The host installed no sink: the event was dropped.
+pub const GLUON_POST_NO_SINK: c_int = 1;
+/// The sink refused it (queue full, too large, host shutting down): dropped.
+pub const GLUON_POST_REJECTED: c_int = 2;
+/// NULL event or json: dropped.
+pub const GLUON_POST_INVALID: c_int = 3;
 
 // ── Ext metadata ───────────────────────────────────────────────
 
@@ -147,6 +162,18 @@ pub const GluonHostApi = extern struct {
         ctx: *anyopaque,
         key: [*:0]const u8,
     ) callconv(.c) ?*const ExtService,
+
+    /// Publish `json` to listeners of `event` from ANY thread. Does not run
+    /// listeners and does not touch Gluon: the host sink queues a copy and the
+    /// host delivers it later on its Gluon thread, as if `emit` had been called
+    /// there. `event`/`json` are copied before this returns. Returns a
+    /// GLUON_POST_* code; anything but OK means the event was dropped.
+    /// THE ONLY thread-safe function in this struct.
+    post: *const fn (
+        ctx: *anyopaque,
+        event: ?[*:0]const u8,
+        json: ?[*:0]const u8,
+    ) callconv(.c) c_int,
 };
 
 // ── Ext vtable ─────────────────────────────────────────────────

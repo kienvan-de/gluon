@@ -72,6 +72,11 @@ exports one symbol and gets the full lifecycle — dependency gating, LIFO
 rollback, hot-swap — for free. See [`examples/ext/`](examples/ext/) for the same
 plugin written in Zig, C, and Rust.
 
+Gluon itself is single-threaded. A plugin (or host) with other threads publishes
+events with `host->post`, which hands them to a host-owned queue; the host
+delivers them on its Gluon thread. See *Threading and `post`* in
+[DEVELOPMENT.md](DEVELOPMENT.md).
+
 ---
 
 ## Installation

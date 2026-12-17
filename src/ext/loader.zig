@@ -107,7 +107,11 @@ pub const Extension = struct {
     /// for `Orchestrator.loadWithConfig`'s `config` parameter.
     /// The DynConfig bundles vtable + provide_keys for dynApply.
     pub fn vtableConfig(self: *Extension) ?*anyopaque {
-        self.dyn_config = .{ .vtable = self.vtable, .provide_keys = self.provide_keys };
+        self.dyn_config = .{
+            .vtable = self.vtable,
+            .inject_keys = self.inject_keys,
+            .provide_keys = self.provide_keys,
+        };
         return &self.dyn_config;
     }
 };
@@ -136,8 +140,31 @@ const ExtIterState = struct {
 /// Owned by Extension; its address is stable for the lifetime of the loader.
 pub const DynConfig = struct {
     vtable: *const GluonExtVTable,
+    /// Declared inject keys. `dynApply` hands the host's post sink to a plugin
+    /// ONLY if it declared `ext_post_sink_key` here: that declaration is what
+    /// makes Gluon order activation (sink first) and teardown (plugin first),
+    /// so a plugin can never hold a sink whose provider is already gone.
+    inject_keys: []const Key,
     provide_keys: []const Key,
 };
+
+/// The sink to wire into a plugin's bridge: the host's `PostSink` if the plugin
+/// declared `ext_post_sink_key` in `inject` (Gluon then guarantees it is
+/// provided and outlives the plugin), otherwise null. A plugin that did not
+/// declare the key gets `GLUON_POST_NO_SINK` even if the host provided a sink:
+/// without the declaration nothing would stop the sink's provider from being
+/// unloaded while the plugin still holds (and posts through) a copy of it.
+fn postSinkFor(ctx: *Context, inject_keys: []const Key) !?host_mod.PostSink {
+    const declared = for (inject_keys) |k| {
+        if (std.mem.eql(u8, k.name, host_mod.ext_post_sink_key.name)) break true;
+    } else false;
+    if (!declared) return null;
+    return ctx.store.get(host_mod.PostSink, host_mod.ext_post_sink_key) catch |err| switch (err) {
+        // Not provided: unreachable for an injected key, but not fatal.
+        error.NotProvided => null,
+        else => err, // e.g. TypeMismatch: a host bug, surface it
+    };
+}
 
 fn dynApply(ctx: *Context, config: ?*anyopaque) anyerror!Context.Iterator {
     // config carries a *const DynConfig (vtable + declared provide_keys).
@@ -152,7 +179,17 @@ fn dynApply(ctx: *Context, config: ?*anyopaque) anyerror!Context.Iterator {
             errdefer a.destroy(bridge);
             // Pass the declared provide_keys so cProvideOpaque can enforce
             // that the plugin only writes keys it declared (H3 guard).
-            bridge.* = .{ .ctx = c, .allocator = a, .declared_provide = d.provide_keys };
+            // The post sink is read ONCE here, on the Gluon thread, and copied
+            // into the bridge's immutable field so that `cPost` never touches
+            // the store from another thread. Only a plugin that declared the
+            // sink key in `inject` gets it (see DynConfig.inject_keys).
+            const sink = try postSinkFor(c, d.inject_keys);
+            bridge.* = .{
+                .ctx = c,
+                .allocator = a,
+                .declared_provide = d.provide_keys,
+                .post_sink = sink,
+            };
 
             // Heap-allocate the host API so the plugin can safely store its
             // address in its handle for use during deactivate.
@@ -344,6 +381,9 @@ pub fn keysFromCList(
 
     const keys = try allocator.alloc(Key, n);
     errdefer allocator.free(keys);
+    // Names duped so far, freed if a later allocation fails (no partial leak).
+    var made: usize = 0;
+    errdefer for (keys[0..made]) |k| allocator.free(k.name);
 
     // M7 fix: dupe each key name into host-owned memory so the Key slices
     // remain valid regardless of the plugin's storage lifetime. Previously the
@@ -352,6 +392,7 @@ pub fn keysFromCList(
     for (0..n) |i| {
         const name = try allocator.dupe(u8, abi.cStrSlice(list[i].?));
         keys[i] = host_mod.extServiceKey(name);
+        made += 1;
     }
     return keys;
 }

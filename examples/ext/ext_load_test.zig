@@ -14,6 +14,8 @@
 const std = @import("std");
 const gluon = @import("gluon");
 const paths = @import("build_paths");
+const builtin = @import("builtin");
+const Mailbox = @import("post_mailbox").Mailbox;
 
 const Context = gluon.Context;
 const Key = gluon.Key;
@@ -263,6 +265,127 @@ fn testMetadata(allocator: std.mem.Allocator, plugin_path: []const u8) !void {
     std.debug.print("[metadata] OK\n", .{});
 }
 
+// ── post(): a plugin's worker thread publishes; the host drains ──────────────
+
+/// Mirrors `Stats` in ext_poster.zig.
+const PosterStats = extern struct {
+    total: u32,
+    posted: std.atomic.Value(u32),
+    refused: std.atomic.Value(u32),
+    finished: std.atomic.Value(u32),
+};
+
+/// Mirrors `CollectorStats` in ext_collector.c.
+const CollectorStats = extern struct {
+    count: u64,
+    out_of_order: u64,
+    next_seq: u64,
+    first_thread: u64,
+    other_thread: u64,
+};
+
+fn currentThread() u64 {
+    if (builtin.os.tag == .windows) return 0; // collector uses GetCurrentThreadId there
+    const t = std.c.pthread_self();
+    return switch (@typeInfo(@TypeOf(t))) {
+        .pointer => @intFromPtr(t),
+        else => @intCast(t),
+    };
+}
+
+/// A real `.so` with its own worker thread posts through `host->post`; a real C
+/// `.so` listens. The test thread is the host's Gluon thread and the ONLY thread
+/// that touches Gluon: it drains the mailbox with emitJson.
+///
+///   drain_all = true : drain every event (5000 through a 64-slot queue, so the
+///                      plugin must handle REJECTED back-pressure), then unload.
+///   drain_all = false: drain only 100, then unload the poster WHILE its worker
+///                      is blocked on a full queue — deactivate must stop+join it.
+fn testPostFromPluginThread(
+    allocator: std.mem.Allocator,
+    poster_path: []const u8,
+    collector_path: []const u8,
+    drain_all: bool,
+) !void {
+    const label = if (drain_all) "post: drain all" else "post: unload mid-flight";
+    std.debug.print("\n[{s}]\n", .{label});
+
+    var poster_loader = try ExtLoader.open(allocator, poster_path);
+    defer poster_loader.deinit();
+    var collector_loader = try ExtLoader.open(allocator, collector_path);
+    defer collector_loader.deinit();
+
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    var mb = try Mailbox.init(allocator, threaded.io(), 64);
+    defer mb.deinit();
+    var sink_cfg = mb.sink();
+
+    var orch = try Orchestrator.init(allocator);
+    defer orch.deinit();
+
+    const bus_id = try orch.load(bus_provider_component, gluon.component.root);
+    const sink_id = try orch.loadWithConfig(gluon.post_sink_component, gluon.component.root, &sink_cfg);
+    const col_id = try orch.loadWithConfig(collector_loader.pluginComponent(), gluon.component.root, collector_loader.vtableConfig());
+    expectEqual(gluon.Phase, gluon.Phase.active, orch.registry.get(col_id).?.phase, "collector active");
+
+    // The poster injects the sink, which is already provided: it activates
+    // immediately and its worker thread starts posting.
+    const po_id = try orch.loadWithConfig(poster_loader.pluginComponent(), gluon.component.root, poster_loader.vtableConfig());
+    expectEqual(gluon.Phase, gluon.Phase.active, orch.registry.get(po_id).?.phase, "poster active");
+
+    const pst_svc = try orch.root_ctx.get(*const gluon.ExtService, gluon.extServiceKey("poster.stats"));
+    const col_svc = try orch.root_ctx.get(*const gluon.ExtService, gluon.extServiceKey("collector.stats"));
+    const pst: *PosterStats = @ptrCast(@alignCast(pst_svc.ptr));
+    const col: *const CollectorStats = @ptrCast(@alignCast(col_svc.ptr));
+
+    // Drain on THIS thread (the Gluon thread), blocking like a real host loop,
+    // until the target is reached.
+    const target: usize = if (drain_all) pst.total else 100;
+    var delivered: usize = 0;
+    while (delivered < target) {
+        mb.deliverWait(orch.root_ctx, .{ .duration = .{
+            .raw = .fromSeconds(10),
+            .clock = .awake,
+        } }) catch |err| {
+            std.debug.print("[{s}] drain failed after {d} events: {}\n", .{ label, delivered, err });
+            expect(false, "timed out or failed waiting for posted events");
+            break;
+        };
+        delivered += 1;
+    }
+
+    if (drain_all) {
+        while (pst.finished.load(.acquire) == 0) std.Thread.yield() catch {};
+        expectEqual(u32, pst.total, pst.posted.load(.acquire), "poster posted everything");
+    } else {
+        // The worker is parked behind a full queue: it cannot have finished.
+        expect(pst.posted.load(.acquire) < pst.total, "worker still blocked on a full queue");
+        expectEqual(u32, 0, pst.finished.load(.acquire), "worker not finished before unload");
+    }
+    std.debug.print("[{s}] posted={d} refused(back-pressure)={d}\n", .{ label, pst.posted.load(.acquire), pst.refused.load(.acquire) });
+
+    // Unload the poster: deactivate stops AND joins the worker before returning.
+    try orch.unloadFiber(po_id);
+    expectEqual(gluon.Phase, gluon.Phase.inactive, orch.registry.get(po_id).?.phase, "poster inactive after unload");
+
+    // Anything it managed to enqueue before it stopped is still delivered —
+    // nothing accepted is lost.
+    _ = try mb.deliverAll(orch.root_ctx);
+
+    expect(col.count >= target, "collector got at least the drained events");
+    if (drain_all) expectEqual(u64, pst.total, col.count, "every event delivered exactly once");
+    expectEqual(u64, 0, col.out_of_order, "events arrived in the order they were posted");
+    expectEqual(u64, 0, col.other_thread, "every handler ran on one thread");
+    if (builtin.os.tag != .windows)
+        expectEqual(u64, currentThread(), col.first_thread, "handlers ran on the HOST (drain) thread, not the poster's");
+
+    try orch.unloadFiber(col_id);
+    try orch.unloadFiber(sink_id);
+    try orch.unloadFiber(bus_id);
+    std.debug.print("[{s}] OK\n", .{label});
+}
+
 // ── Entry point ───────────────────────────────────────────────────
 
 // The GreeterService struct both the greeter .so and this host agree on.
@@ -325,6 +448,8 @@ pub fn main() !void {
     std.debug.print("C   printer:  {s}\n", .{paths.c_printer_path});
     std.debug.print("Zig greeter:  {s}\n", .{paths.zig_greeter_path});
     std.debug.print("C   greeter:  {s}\n", .{paths.c_greeter_path});
+    std.debug.print("Zig poster:   {s}\n", .{paths.zig_poster_path});
+    std.debug.print("C   collector:{s}\n", .{paths.c_collector_path});
 
     // Pattern B — EventBus emit/subscribe.
     // Zig printer has no greeter dep; c_printer now injects "greeter.service".
@@ -345,6 +470,10 @@ pub fn main() !void {
 
     // get_opaque: c_printer calls get_opaque("greeter.service") in activate().
     try testGetOpaque(allocator, paths.c_printer_path, paths.c_greeter_path);
+
+    // post(): plugin worker thread -> host mailbox -> emitJson on the host thread.
+    try testPostFromPluginThread(allocator, paths.zig_poster_path, paths.c_collector_path, true);
+    try testPostFromPluginThread(allocator, paths.zig_poster_path, paths.c_collector_path, false);
 
     if (failed) {
         std.debug.print("\n=== SOME TESTS FAILED ===\n", .{});

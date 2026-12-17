@@ -76,6 +76,37 @@ pub fn build(b: *std.Build) void {
     const ext_ex_tests = b.addTest(.{ .root_module = ext_ex_mod });
     test_step.dependOn(&b.addRunArtifact(ext_ex_tests).step);
 
+    // Post mailbox example (host half of `host->post`): bounded sink + drain
+    // loop. Its tests are the concurrency / re-entrancy tests for post().
+    const post_mailbox_mod = b.addModule("post_mailbox", .{
+        .root_source_file = b.path("examples/ext/post_mailbox.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    post_mailbox_mod.addImport("gluon", gluon_mod);
+    const post_mailbox_tests = b.addTest(.{ .root_module = post_mailbox_mod });
+    test_step.dependOn(&b.addRunArtifact(post_mailbox_tests).step);
+
+    // Same tests under ThreadSanitizer. Opt-in (`zig build test-tsan`): not part
+    // of `test` because TSAN is not available on every target. Gluon itself is
+    // rebuilt with the sanitizer so races inside it would be reported too.
+    const tsan_gluon_mod = b.createModule(.{
+        .root_source_file = b.path("src/gluon.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    const tsan_mailbox_mod = b.createModule(.{
+        .root_source_file = b.path("examples/ext/post_mailbox.zig"),
+        .target = target,
+        .optimize = optimize,
+        .sanitize_thread = true,
+    });
+    tsan_mailbox_mod.addImport("gluon", tsan_gluon_mod);
+    const tsan_tests = b.addTest(.{ .root_module = tsan_mailbox_mod });
+    const tsan_step = b.step("test-tsan", "Run the post() concurrency tests under ThreadSanitizer");
+    tsan_step.dependOn(&b.addRunArtifact(tsan_tests).step);
+
     // ── Ext shared libraries ─────────────────────────────────────────────────
     //
     // Build the example extensions as real shared libraries, then run an
@@ -152,6 +183,40 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(c_greeter_lib);
     ext_step.dependOn(&c_greeter_lib.step);
 
+    // post(): Zig poster (owns a worker thread) + C collector (plain listener).
+    const zig_poster_mod = b.createModule(.{
+        .root_source_file = b.path("examples/ext/ext_poster.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    zig_poster_mod.addImport("gluon_abi", gluon_abi_mod);
+    const zig_poster_lib = b.addLibrary(.{
+        .name = "gluon_zig_poster",
+        .linkage = .dynamic,
+        .root_module = zig_poster_mod,
+    });
+    b.installArtifact(zig_poster_lib);
+    ext_step.dependOn(&zig_poster_lib.step);
+
+    const c_collector_mod = b.createModule(.{
+        .target = target,
+        .optimize = optimize,
+    });
+    c_collector_mod.addCSourceFile(.{
+        .file = b.path("examples/ext/ext_collector.c"),
+        .flags = &.{"-std=c99"},
+    });
+    c_collector_mod.addIncludePath(b.path("include"));
+    c_collector_mod.link_libc = true;
+    const c_collector_lib = b.addLibrary(.{
+        .name = "gluon_c_collector",
+        .linkage = .dynamic,
+        .root_module = c_collector_mod,
+    });
+    b.installArtifact(c_collector_lib);
+    ext_step.dependOn(&c_collector_lib.step);
+
     // Integration test: actual ExtLoader.open with compiled .so files.
     // Lives under a SEPARATE step (test-ext) so `zig build test` doesn't
     // need to compile two shared libraries on every run.
@@ -161,6 +226,8 @@ pub fn build(b: *std.Build) void {
     build_paths.addOptionPath("c_printer_path",   c_printer_lib.getEmittedBin());
     build_paths.addOptionPath("zig_greeter_path", zig_greeter_lib.getEmittedBin());
     build_paths.addOptionPath("c_greeter_path",   c_greeter_lib.getEmittedBin());
+    build_paths.addOptionPath("zig_poster_path",  zig_poster_lib.getEmittedBin());
+    build_paths.addOptionPath("c_collector_path", c_collector_lib.getEmittedBin());
 
     const ext_load_mod = b.createModule(.{
         .root_source_file = b.path("examples/ext/ext_load_test.zig"),
@@ -169,6 +236,7 @@ pub fn build(b: *std.Build) void {
     });
     ext_load_mod.addImport("gluon", gluon_mod);
     ext_load_mod.addOptions("build_paths", build_paths);
+    ext_load_mod.addImport("post_mailbox", post_mailbox_mod);
     // Without libc, std.DynLib on Linux uses Zig's own ELF loader, which
     // cannot relocate these plugins (segfaults). Link libc to use dlopen.
     ext_load_mod.link_libc = true;
@@ -182,6 +250,8 @@ pub fn build(b: *std.Build) void {
     ext_load_exe.step.dependOn(&c_printer_lib.step);
     ext_load_exe.step.dependOn(&zig_greeter_lib.step);
     ext_load_exe.step.dependOn(&c_greeter_lib.step);
+    ext_load_exe.step.dependOn(&zig_poster_lib.step);
+    ext_load_exe.step.dependOn(&c_collector_lib.step);
     const run_ext_load = b.addRunArtifact(ext_load_exe);
     run_ext_load.setCwd(b.path("."));
     const ext_test_step = b.step("test-ext", "Run ExtLoader integration tests (builds .so extensions)");

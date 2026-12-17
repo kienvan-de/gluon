@@ -439,3 +439,189 @@ test "dynamic plugin OOM safety: full lifecycle leaks nothing on any allocation 
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
 }
+
+// ── post(): sink provisioned like the bus, read by dynApply ───────────────
+//
+// An inline "poster" plugin that keeps its `host` so the test can call
+// `host->post` the way a worker thread would (single-threaded here; the real
+// cross-thread behaviour is covered by post_mailbox.zig and `zig build test-ext`).
+
+const PosterInject = [_:null]?[*:0]const u8{ "gluon.dyn.bus", "gluon.dyn.post_sink", null };
+const PosterInjectNoSink = [_:null]?[*:0]const u8{ "gluon.dyn.bus", null };
+const PosterProvide = [_:null]?[*:0]const u8{null};
+const PosterMeta = GluonExtMeta{ .name = "poster", .inject = &PosterInject, .provide = &PosterProvide };
+const PosterNoSinkMeta = GluonExtMeta{ .name = "poster_nosink", .inject = &PosterInjectNoSink, .provide = &PosterProvide };
+
+var g_poster_host: ?*const GluonHostApi = null;
+
+fn posterMeta() callconv(.c) *const GluonExtMeta {
+    return &PosterMeta;
+}
+fn posterNoSinkMeta() callconv(.c) *const GluonExtMeta {
+    return &PosterNoSinkMeta;
+}
+fn posterActivate(host: *const GluonHostApi) callconv(.c) ?*GluonExtHandle {
+    g_poster_host = host;
+    const h = std.heap.c_allocator.create(u8) catch return null;
+    return @ptrCast(h);
+}
+fn posterDeactivate(raw: *GluonExtHandle) callconv(.c) void {
+    g_poster_host = null;
+    std.heap.c_allocator.destroy(@as(*u8, @ptrCast(raw)));
+}
+const poster_vtable = GluonExtVTable{ .meta = posterMeta, .activate = posterActivate, .deactivate = posterDeactivate };
+const poster_nosink_vtable = GluonExtVTable{ .meta = posterNoSinkMeta, .activate = posterActivate, .deactivate = posterDeactivate };
+
+/// Host-side sink for these tests: records the last event, accepts it.
+const TestSink = struct {
+    calls: u32 = 0,
+    last_event: [32]u8 = undefined,
+    last_event_len: usize = 0,
+    last_json: [64]u8 = undefined,
+    last_json_len: usize = 0,
+    fn post(raw: ?*anyopaque, event: [*:0]const u8, json: [*:0]const u8) callconv(.c) c_int {
+        const self: *TestSink = @ptrCast(@alignCast(raw.?));
+        const e = std.mem.span(event);
+        const j = std.mem.span(json);
+        @memcpy(self.last_event[0..e.len], e);
+        self.last_event_len = e.len;
+        @memcpy(self.last_json[0..j.len], j);
+        self.last_json_len = j.len;
+        self.calls += 1;
+        return 0;
+    }
+    fn sink(self: *TestSink) host_mod.PostSink {
+        return .{ .ctx = self, .post = post };
+    }
+};
+
+test "post: a plugin that injects the sink activates after it and posts through it" {
+    var ts = TestSink{};
+    var sink_cfg = ts.sink();
+    var poster = try pluginFromVtable(std.testing.allocator, &poster_vtable);
+    defer poster.deinit();
+
+    var orch = try Orchestrator.init(std.testing.allocator);
+    defer orch.deinit();
+    _ = try orch.load(bus_provider_component, gluon.component.root);
+
+    // Plugin first: waits for the sink (Spatial composability).
+    const p_id = try orch.loadWithConfig(poster.component(), gluon.component.root, poster.vtableConfig());
+    try std.testing.expectEqual(gluon.Phase.inactive, orch.registry.get(p_id).?.phase);
+
+    const sink_id = try orch.loadWithConfig(host_mod.post_sink_component, gluon.component.root, &sink_cfg);
+    try std.testing.expectEqual(gluon.Phase.active, orch.registry.get(p_id).?.phase);
+
+    const host = g_poster_host.?;
+    try std.testing.expectEqual(abi.GLUON_POST_OK, host.post(host.ctx, "task.moved", "{\"id\":1}"));
+    try std.testing.expectEqual(@as(u32, 1), ts.calls);
+    try std.testing.expectEqualStrings("task.moved", ts.last_event[0..ts.last_event_len]);
+    try std.testing.expectEqualStrings("{\"id\":1}", ts.last_json[0..ts.last_json_len]);
+
+    // Temporal composability: unloading the sink deactivates the plugin first,
+    // so no plugin can post into a sink that is gone.
+    try orch.unloadFiber(sink_id);
+    try std.testing.expectEqual(gluon.Phase.inactive, orch.registry.get(p_id).?.phase);
+    try std.testing.expect(g_poster_host == null);
+    try std.testing.expect(!orch.root_ctx.has(host_mod.ext_post_sink_key));
+}
+
+test "post: without a provided sink a plugin gets NO_SINK (and nothing crashes)" {
+    var poster = try pluginFromVtable(std.testing.allocator, &poster_nosink_vtable);
+    defer poster.deinit();
+
+    var orch = try Orchestrator.init(std.testing.allocator);
+    defer orch.deinit();
+    _ = try orch.load(bus_provider_component, gluon.component.root);
+    const p_id = try orch.loadWithConfig(poster.component(), gluon.component.root, poster.vtableConfig());
+    try std.testing.expectEqual(gluon.Phase.active, orch.registry.get(p_id).?.phase);
+
+    const host = g_poster_host.?;
+    try std.testing.expectEqual(abi.GLUON_POST_NO_SINK, host.post(host.ctx, "e", "{}"));
+    try std.testing.expectEqual(abi.GLUON_POST_INVALID, host.post(host.ctx, null, "{}"));
+}
+
+test "post: a posted event is delivered to a C subscriber via emitJson on the host thread" {
+    var ts = TestSink{};
+    var sink_cfg = ts.sink();
+    var poster = try pluginFromVtable(std.testing.allocator, &poster_vtable);
+    defer poster.deinit();
+    var printer_plugin = try pluginFromVtable(std.testing.allocator, &printer_vtable);
+    defer printer_plugin.deinit();
+    var printed = PrinterSink.init(std.testing.allocator);
+    defer printed.deinit();
+    g_printer_sink = &printed;
+    defer g_printer_sink = null;
+
+    var orch = try Orchestrator.init(std.testing.allocator);
+    defer orch.deinit();
+    _ = try orch.load(bus_provider_component, gluon.component.root);
+    _ = try orch.loadWithConfig(host_mod.post_sink_component, gluon.component.root, &sink_cfg);
+    _ = try orch.loadWithConfig(printer_plugin.component(), gluon.component.root, printer_plugin.vtableConfig());
+    _ = try orch.loadWithConfig(poster.component(), gluon.component.root, poster.vtableConfig());
+
+    // Plugin posts; nothing is delivered yet (post never runs listeners).
+    const host = g_poster_host.?;
+    try std.testing.expectEqual(abi.GLUON_POST_OK, host.post(host.ctx, "print", "{\"msg\":\"hi\"}"));
+    try std.testing.expectEqual(@as(usize, 0), printed.lines.items.len);
+
+    // The host's drain delivers the copy it kept, on its own thread.
+    const n = try gluon.emitJson(
+        orch.root_ctx,
+        ts.last_event[0..ts.last_event_len],
+        ts.last_json[0..ts.last_json_len],
+    );
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(@as(usize, 1), printed.lines.items.len);
+    try std.testing.expectEqualStrings("{\"msg\":\"hi\"}", printed.lines.items[0]);
+}
+
+test "post: sink + poster lifecycle leaks nothing on any allocation failure" {
+    const Scenario = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var ts = TestSink{};
+            var sink_cfg = ts.sink();
+            var poster = try pluginFromVtable(allocator, &poster_vtable);
+            defer poster.deinit();
+
+            var orch = try Orchestrator.init(allocator);
+            defer orch.deinit();
+
+            const bus_id = try orch.load(bus_provider_component, gluon.component.root);
+            const sink_id = try orch.loadWithConfig(host_mod.post_sink_component, gluon.component.root, &sink_cfg);
+            const p_id = try orch.loadWithConfig(poster.component(), gluon.component.root, poster.vtableConfig());
+            try orch.unloadFiber(p_id);
+            try orch.removeFiber(p_id);
+            try orch.unloadFiber(sink_id);
+            try orch.removeFiber(sink_id);
+            try orch.unloadFiber(bus_id);
+            try orch.removeFiber(bus_id);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Scenario.run, .{});
+}
+
+test "post: a plugin that did not inject the sink key gets NO_SINK even if the host provided one" {
+    // Without the `inject` declaration Gluon would not order teardown, so the
+    // plugin could keep posting into a sink whose provider was unloaded.
+    var ts = TestSink{};
+    var sink_cfg = ts.sink();
+    var poster = try pluginFromVtable(std.testing.allocator, &poster_nosink_vtable);
+    defer poster.deinit();
+
+    var orch = try Orchestrator.init(std.testing.allocator);
+    defer orch.deinit();
+    _ = try orch.load(bus_provider_component, gluon.component.root);
+    const sink_id = try orch.loadWithConfig(host_mod.post_sink_component, gluon.component.root, &sink_cfg);
+    const p_id = try orch.loadWithConfig(poster.component(), gluon.component.root, poster.vtableConfig());
+    try std.testing.expectEqual(gluon.Phase.active, orch.registry.get(p_id).?.phase);
+    try std.testing.expect(orch.root_ctx.has(host_mod.ext_post_sink_key)); // sink IS provided
+
+    const host = g_poster_host.?;
+    try std.testing.expectEqual(abi.GLUON_POST_NO_SINK, host.post(host.ctx, "e", "{}"));
+    try std.testing.expectEqual(@as(u32, 0), ts.calls);
+
+    // Unloading the sink does not touch this plugin (it never depended on it).
+    try orch.unloadFiber(sink_id);
+    try std.testing.expectEqual(gluon.Phase.active, orch.registry.get(p_id).?.phase);
+}

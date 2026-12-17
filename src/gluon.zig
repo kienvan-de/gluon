@@ -101,6 +101,10 @@ pub const ExtService = ext.gluon_abi.ExtService;
 pub const extServiceKey = ext.host.extServiceKey;
 pub const ExtLoader = ext.loader.ExtLoader;
 pub const ext_bus_key = ext.host.ext_bus_key;
+pub const PostSink = ext.host.PostSink;
+pub const ext_post_sink_key = ext.host.ext_post_sink_key;
+pub const post_sink_component = ext.host.post_sink_component;
+pub const emitJson = ext.host.emitJson;
 
 // Test-only helpers (not part of the public API): the well-formedness
 // invariant checker and the randomized scheduler property test.

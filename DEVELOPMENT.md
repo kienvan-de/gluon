@@ -7,8 +7,9 @@ Building, testing, and the internals of Gluon.
 ## Build & test
 
 ```sh
-zig build test        # unit + integration tests (179 tests, no dlopen)
+zig build test        # unit + integration tests (no dlopen)
 zig build test-ext    # dynamic-plugin tests: builds .so/.dylib, loads via dlopen (macOS + Linux verified)
+zig build test-tsan   # the host->post concurrency tests under ThreadSanitizer (opt-in)
 zig build run-hello   # run the hello-greeter example against real stdin/stdout
 zig build ext-plugins # build the example plugin shared libraries
 ```
@@ -191,7 +192,7 @@ src/
 ├── scheduler/            scheduler seam (.blocking / .evented over std.Io)
 ├── ext/                  dynamic plugins (C ABI, dlopen)
 │   ├── gluon_abi.zig       shared ABI types (Zig; no Gluon internals)
-│   ├── host.zig            GluonHostApi bridge (C fn ptrs → Context)
+│   ├── host.zig            GluonHostApi bridge (C fn ptrs → Context), PostSink, emitJson
 │   └── loader.zig          ExtLoader: dlopen wrapper, vtable → Component
 └── testing/              invariant checker + randomized schedule property test
 
@@ -226,6 +227,7 @@ Gluon passes a `GluonHostApi` to `activate` that bridges into the runtime:
 |---|---|---|
 | `subscribe` / `unsubscribe` / `emit` | EventBus (JSON `[]const u8` payload) | pub/sub |
 | `provide_opaque` / `withdraw_opaque` | coeffect store (`ExtService` wrapper) | shared service |
+| `post` | the host's `PostSink` (any thread) | cross-thread publish |
 
 The plugin never imports any Gluon source — only the ABI contract:
 
@@ -236,6 +238,166 @@ Once loaded, a plugin is an ordinary Gluon `Component` — it gets dependency
 gating, LIFO rollback, Theorem 70 ordering, and hot-swap exactly like a native
 Zig component. `ExtLoader.open(path)` does the `dlopen`, reads the vtable, and
 returns the Component.
+
+### Threading and `post`
+
+**The rule: Gluon belongs to one thread.** `EventBus`, the coeffect store and
+the accumulator have no locks, and `emit` runs listeners inline on the caller's
+thread. Pick one thread — the host's *Gluon thread* — that owns the
+`Orchestrator`, loads and unloads plugins, and runs every plugin callback
+(`activate`, `deactivate`, event handlers). All Gluon APIs are called from that
+thread only. Any other thread that wants to publish an event uses **`post`**.
+
+| Who / where | May call | Must not call |
+|---|---|---|
+| Gluon thread (host + plugin callbacks) | everything: `emit`, `subscribe`, `provide_opaque`, `get_opaque`, `ctx.*`, `emitJson`, `post` | — |
+| Any other thread (UI, file watcher, worker, plugin-created thread) | **`post` only** (a plugin: `host->post`; the host: the sink's `post`) | `emit`, `subscribe`, `unsubscribe`, `provide_opaque`, `withdraw_opaque`, `get_opaque`, `ctx.*`, `store.*`, `emitJson` — undefined behaviour |
+
+`post(event, json)` never touches Gluon. It copies the strings to a host-owned
+queue and returns. The host's Gluon thread later pops them and calls
+`gluon.emitJson`, exactly as if `emit` had been called there. Listeners cannot
+tell the two apart, and they always run on the Gluon thread — so a plugin's
+handlers and its `deactivate` never race.
+
+```
+any thread ── post(event, json) ──▶ PostSink (host: lock, copy, enqueue, wake)
+                                         │ drained by the host
+Gluon thread ───────────────────▶ emitJson(root_ctx, event, json) ──▶ listeners
+```
+
+Gluon owns no queue and no thread: the queue is the host's
+(`examples/ext/post_mailbox.zig` is a complete, tested one to copy from).
+
+#### Host setup
+
+```zig
+// Once, on the Gluon thread, before loading plugins:
+var mailbox = try Mailbox.init(allocator, io, 1024);   // the host's queue
+var sink = mailbox.sink();                             // gluon.PostSink { ctx, post }
+_ = try orch.load(bus_provider_component, gluon.component.root);
+_ = try orch.loadWithConfig(gluon.post_sink_component, gluon.component.root, &sink);
+// ... load plugins ...
+
+// The Gluon thread's loop: block, pop, release the lock, emitJson.
+_ = try mailbox.run(orch.root_ctx);                    // returns after mailbox.close()
+```
+
+The sink is provisioned like the bus — as a coeffect — and read once when a
+plugin is activated. `sink.ctx` must stay valid until every plugin that can post
+has been unloaded.
+
+#### Example: the UI thread changes a value
+
+Say the UI runs on the main thread and Gluon on its own thread. The UI never
+writes Gluon state; it sends a message, and a listener on the Gluon thread
+applies it:
+
+```zig
+// UI thread — returns immediately, never blocks on Gluon:
+fn onThemeChanged(sink: gluon.PostSink, theme: []const u8) void {
+    var buf: [128]u8 = undefined;
+    const json = std.fmt.bufPrintSentinel(&buf, "{{\"theme\":\"{s}\"}}", .{theme}, 0) catch return;
+    if (sink.post(sink.ctx, "settings.changed", json.ptr) != 0) {
+        // refused (queue full / shutting down) — coalesce or retry next tick
+    }
+}
+// Gluon thread — an extension subscribed to "settings.changed" in activate();
+// its handler runs on the Gluon thread and updates its state / the store.
+```
+
+- **Write by message, not by access.** Carry the new value in the payload. Do not
+  call `ctx.set` / `store.set` from the UI thread.
+- **Reading back.** The UI cannot read the store either. Have the Gluon thread
+  publish a snapshot the UI can read safely (an atomic, or a mutex-protected
+  copy), or send the result to the UI.
+- **Gluon → UI.** Gluon does not provide this direction. A listener on the Gluon
+  thread hands the result to the UI with the toolkit's own mechanism
+  (`dispatch_async(main_queue)`, a Qt queued signal, `PostMessage`, …).
+- **High-rate input** (sliders, typing): the UI must not block on a full queue.
+  Keep only the latest value per key and post that, rather than every step.
+
+#### Example: a plugin with its own thread
+
+```c
+// activate(): spawn the worker. Worker calls ONLY post():
+int rc = host->post(host->ctx, "file.changed", "{\"path\":\"a.txt\"}");
+if (rc == GLUON_POST_REJECTED) { /* back-pressure: count it or retry */ }
+
+// deactivate(): stop AND join the worker before returning.
+```
+
+See `examples/ext/ext_poster.zig` (a worker thread that retries on `REJECTED`)
+and `examples/ext/ext_collector.c` (a plain C listener on the Gluon thread).
+
+#### Return codes
+
+| Code | Value | Meaning |
+|---|---|---|
+| `GLUON_POST_OK` | 0 | accepted; the host will deliver it |
+| `GLUON_POST_NO_SINK` | 1 | no sink for this plugin (see below); event dropped |
+| `GLUON_POST_REJECTED` | 2 | the sink refused it (full, too large, shutting down); dropped |
+| `GLUON_POST_INVALID` | 3 | NULL `event` or `json`; dropped |
+
+Anything but OK means the event was **dropped**: count it, retry, or coalesce.
+
+#### Rules for plugin authors
+
+1. **Declare the sink.** A plugin that uses `post` must list
+   `"gluon.dyn.post_sink"` in `inject`. Gluon then activates it only once a sink
+   exists and deactivates it before the sink goes away, so it can never post
+   into a dead sink. Without the declaration `post` returns `NO_SINK`, even if
+   the host provided a sink.
+2. **Off the Gluon thread, call only `post`.** Anything else is undefined
+   behaviour.
+3. **Stop and join your threads before `deactivate` returns.** Afterwards `host`
+   is freed; a late `post` is a use-after-free.
+4. **Don't wait for delivery.** `post` is fire-and-forget: no listener result, and
+   the handler may run long after `post` returns (or never, if refused).
+5. `event` and `json` are copied before `post` returns; free or reuse them
+   immediately.
+6. `post` is an appended field of `GluonHostApi`: a plugin that calls it on a host
+   built without `post` support reads past the end of the struct.
+
+#### Rules for hosts (the `PostSink`)
+
+1. `post` must be **thread-safe**, **copy** `event` and `json` before returning,
+   not block on Gluon, and never call into Gluon (no `emit`, no `post`).
+2. Return `0` to accept and non-zero to refuse (full, too large, shutting down).
+   **Never drop silently** — `host->post` reports a refusal as `REJECTED`.
+3. Keep per-thread FIFO order and **deliver on one Gluon thread**.
+4. **Pop under the lock, release it, then call `emitJson`.** A listener may call
+   `post` again; holding the queue lock across delivery deadlocks.
+5. `emitJson` can fail (for example the bus is not provided). The event is then
+   gone; surface the error rather than ignoring it.
+6. Keep `sink.ctx` alive until every plugin that can post is unloaded. Provide the
+   sink with `post_sink_component`; plugins that `inject` it are deactivated
+   first.
+7. Optionally hold events posted during startup until all plugins are active so
+   late listeners still receive them — Gluon itself retains nothing, and an emit
+   with no listener is simply lost.
+8. Never call `emitJson`/`emit` or any other Gluon API concurrently with the Gluon
+   thread's own work (loading, unloading, other emits). With the `.evented`
+   scheduler, activations may run on `std.Io` workers; the sink itself is
+   unaffected (thread-safe by definition), but "the Gluon thread" for delivery
+   stays the host's choice and must still be a single one.
+
+#### Common mistakes
+
+| Mistake | Result | Do instead |
+|---|---|---|
+| Calling `host->emit` from a worker / UI thread | data race on the bus and store; handlers run on the wrong thread | `post` |
+| `ctx.set(...)` from the UI thread to "update a value" | data race on the store | post an event; apply it in a listener |
+| Holding the queue lock while calling `emitJson` | deadlock when a listener posts | pop, unlock, then emit |
+| Forgetting to join a plugin thread in `deactivate` | use-after-free in `post` | stop + join first |
+| Not listing `gluon.dyn.post_sink` in `inject` | `NO_SINK` | declare it |
+| Ignoring `REJECTED` | silent event loss | count, retry, or coalesce |
+| Waiting on a listener's result after `post` | deadlock or nothing | post a request event and handle the reply event |
+
+Native Zig components need no `post`: they run on the Gluon thread and call
+`ctx.emit` directly; a native host drains its own queue with `emitJson`. Tests:
+`examples/ext/post_mailbox.zig` (concurrency, re-entrancy, back-pressure — also
+under `zig build test-tsan`) and `zig build test-ext` (real `.so` plugins with a
+worker thread).
 
 ---
 
